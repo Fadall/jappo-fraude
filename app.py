@@ -1,55 +1,87 @@
-"""MIA 506 · journée 1 · le service de détection de fraude.
-
-Ce fichier est le même pour tout le monde. Il importe VOTRE fichier modele.py
-(le code que vous avez écrit ce matin), puis il attend les appels :
-
-    GET  /          qui je suis : versions, heure de démarrage, nombre d'appels
-    POST /predire   une opération en JSON  ->  la réponse de votre fonction predire()
-
-Le service traite UNE requête à la fois, comme une machine à un seul cœur.
-"""
-import datetime, platform, time, traceback
+"""Jàppo Pay v3. Le modèle, le registre et les artefacts restent ceux de la J2."""
+from contextlib import asynccontextmanager
+import logging
+import math
+import os
+import time
 
 from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-t0 = time.time()
-import modele                      # exécute votre code : lit les données, entraîne le modèle
-DUREE_DEMARRAGE = round(time.time() - t0, 1)
-DEMARRE_LE = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+from contrat import Operation
+from stockage import journaliser
 
-import pandas, sklearn
-
-app = FastAPI(title="jappo-fraude")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-COMPTE = {"appels": 0, "erreurs": 0}
+log = logging.getLogger("uvicorn.error")
 
 
-@app.get("/")
-def info():
-    return {
-        "service": "jappo-fraude",
-        "demarre_le": DEMARRE_LE,
-        "duree_demarrage_s": DUREE_DEMARRAGE,
-        "modele": type(getattr(modele, "modele", None)).__name__,
-        "seuil": getattr(modele, "SEUIL_FINAL", None),
-        "versions": {"python": platform.python_version(), "scikit-learn": sklearn.__version__, "pandas": pandas.__version__},
-        "appels": COMPTE["appels"],
-        "erreurs": COMPTE["erreurs"],
-    }
+def charger_modele():
+    import modele
+    return modele.predire_v2, str(modele.ART["version"])
 
 
-@app.post("/predire")
-async def predire(request: Request):
-    COMPTE["appels"] += 1
-    debut = time.perf_counter()
-    try:
-        operation = await request.json()
-        reponse = dict(modele.predire(operation))
-    except Exception as e:             # votre fonction a planté : le service répond 500 au lieu de s'arrêter
-        COMPTE["erreurs"] += 1
-        traceback.print_exc()
-        return JSONResponse(status_code=500, content={"erreur_serveur": type(e).__name__ + " : " + str(e)[:300]})
-    reponse["temps_calcul_ms"] = round((time.perf_counter() - debut) * 1000, 2)
-    return reponse
+def creer_app(charger=charger_modele, enregistrer=None):
+    @asynccontextmanager
+    async def demarrage(app):
+        app.state.predire, app.state.version = charger()
+        app.state.enregistrer = enregistrer
+        if enregistrer is None and os.environ.get("DATABASE_URL"):
+            app.state.enregistrer = journaliser
+        yield
+
+    app = FastAPI(title="Jàppo Pay · atelier", lifespan=demarrage)
+
+    @app.middleware("http")
+    async def mesurer(request, call_next):
+        request.state.debut = time.perf_counter()
+        return await call_next(request)
+
+    def noter(request, status, montant=None, resultat=None):
+        resultat = resultat or {}
+        duree = (time.perf_counter() - request.state.debut) * 1000
+        log.info("jappo status=%s duree_ms=%.2f modele=%s", status, duree, app.state.version)
+        if app.state.enregistrer is None:
+            return True
+        try:
+            app.state.enregistrer((
+                "api", status, duree, montant, resultat.get("probabilite_fraude"),
+                resultat.get("decision"), app.state.version,
+            ))
+        except Exception:
+            log.warning("jappo journal_indisponible resultat_avant_journal=%s", status)
+            return False
+        return True
+
+    @app.exception_handler(RequestValidationError)
+    def refuser(request: Request, erreur: RequestValidationError):
+        noter(request, 422)
+        champs = sorted({".".join(map(str, e["loc"])) for e in erreur.errors()})
+        return JSONResponse(status_code=422, content={"erreur": "contrat_invalide", "champs": champs})
+
+    @app.get("/")
+    def info():
+        return {"service": "jappo-fraude", "version_service": "3", "version_modele": app.state.version,
+                "revision": os.getenv("RENDER_GIT_COMMIT", "local")[:12],
+                "stockage_actif": app.state.enregistrer is not None}
+
+    @app.post("/predire")
+    def predire(operation: Operation, request: Request):
+        try:
+            resultat = dict(app.state.predire(operation.model_dump()))
+            score = float(resultat["probabilite_fraude"])
+            decision = resultat["decision"]
+            if not math.isfinite(score) or not 0 <= score <= 1 or decision not in {"accepter", "bloquer"}:
+                raise ValueError("Réponse inattendue du modèle.")
+        except Exception:
+            noter(request, 500, operation.montant_fcfa)
+            return JSONResponse(status_code=500, content={"erreur": "prediction_indisponible"})
+
+        reponse = {"probabilite_fraude": score, "decision": decision, "version": app.state.version}
+        if not noter(request, 200, operation.montant_fcfa, reponse):
+            return JSONResponse(status_code=503, content={"erreur": "journal_indisponible"})
+        return reponse
+
+    return app
+
+
+app = creer_app()
