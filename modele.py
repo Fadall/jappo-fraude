@@ -87,7 +87,7 @@ SEUIL_FINAL = 0.96      # votre seuil : au plus 100 clients honnêtes bloqués
 VARIABLES_BRUTES = ["date_heure", "type_operation", "montant_fcfa", "solde_avant_fcfa",
 "anciennete_compte_jours", "nb_operations_24h", "nouveau_beneficiaire", "nouvel_appareil"]
 
-def predire(operation):
+def predire_v2(operation):
     manquants = [c for c in VARIABLES_BRUTES if c not in operation]
     if manquants:
         return {"erreur": "champs manquants : " + ", ".join(manquants)}
